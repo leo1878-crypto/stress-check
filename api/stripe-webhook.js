@@ -1,11 +1,71 @@
 export const config = { runtime: 'edge' };
 
+// --- Stripe signature verification (edge / Web Crypto) ---
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+async function verifyStripeSignature(payload, header, secret) {
+  // header format: "t=1234567890,v1=hexsig[,v1=hexsig2]"
+  const parts = {};
+  String(header).split(',').forEach((kv) => {
+    const idx = kv.indexOf('=');
+    if (idx === -1) return;
+    const k = kv.slice(0, idx).trim();
+    const v = kv.slice(idx + 1).trim();
+    if (!k) return;
+    (parts[k] = parts[k] || []).push(v);
+  });
+  const t = parts.t && parts.t[0];
+  const sigs = parts.v1 || [];
+  if (!t || sigs.length === 0) return false;
+
+  const signedPayload = t + '.' + payload;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(signedPayload));
+  const expected = Array.from(new Uint8Array(mac)).map((b) => b.toString(16).padStart(2, '0')).join('');
+
+  for (const s of sigs) {
+    if (timingSafeEqual(s, expected)) return true;
+  }
+  return false;
+}
+
 export default async function handler(req) {
   if (req.method !== 'POST') {
     return new Response('Method not allowed', { status: 405 });
   }
 
   const body = await req.text();
+
+  // --- Verify the event really came from Stripe ---
+  // Monitor mode by default: compute validity and log it, but still process,
+  // so provisioning can't break if STRIPE_WEBHOOK_SECRET doesn't match the
+  // live endpoint. Set STRIPE_SIG_ENFORCE=true to start rejecting fakes.
+  const WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
+  const ENFORCE_SIG = String(process.env.STRIPE_SIG_ENFORCE || '').toLowerCase() === 'true';
+  const sigHeader = req.headers.get('stripe-signature') || '';
+  let sigValid = null;
+  if (WEBHOOK_SECRET && sigHeader) {
+    try { sigValid = await verifyStripeSignature(body, sigHeader, WEBHOOK_SECRET); }
+    catch (e) { sigValid = false; }
+  }
+  if (sigValid === false) {
+    console.log('stripe-signature INVALID', JSON.stringify({ enforce: ENFORCE_SIG }));
+    if (ENFORCE_SIG) return new Response('Invalid signature', { status: 400 });
+  } else if (sigValid === null) {
+    console.log('stripe-signature NOT CHECKED', JSON.stringify({ hasSecret: !!WEBHOOK_SECRET, hasHeader: !!sigHeader }));
+    if (ENFORCE_SIG && WEBHOOK_SECRET) return new Response('Missing signature', { status: 400 });
+  }
 
   let event;
   try {
@@ -317,12 +377,15 @@ export default async function handler(req) {
           updateData.cancels_at = null;
         }
 
-        // Detect plan change by price
+        // Detect plan change by price. Legacy path: the app now sells one-time
+        // payments, so subscription events rarely fire. Plan names kept
+        // consistent with the checkout handler's vocabulary (year / month / week)
+        // instead of the old yearly / full / base, which the app never used.
         if (subscription.items && subscription.items.data && subscription.items.data[0] && subscription.items.data[0].price) {
           const amount = subscription.items.data[0].price.unit_amount || 0;
-          if (amount >= 9900) updateData.plan = 'yearly';
-          else if (amount >= 1490) updateData.plan = 'full';
-          else if (amount >= 990) updateData.plan = 'base';
+          if (amount >= 9900) updateData.plan = 'year';
+          else if (amount >= 990) updateData.plan = 'month';
+          else if (amount > 0) updateData.plan = 'week';
         }
 
         await fetch(`${SUPABASE_URL}/rest/v1/profiles?stripe_customer_id=eq.${encodeURIComponent(customerId)}`, {

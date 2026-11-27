@@ -2851,36 +2851,23 @@ function selectPlan(p){
   gev('plan_selected',{plan:p});
 }
 
-function handlePay(){
-  // Stripe one-time Payment Links (One-off prices, no auto-charge). year_after_month reuses the annual link.
-  const links={
-    week_promo:'https://buy.stripe.com/dRm4gy4UO9UT5TmfyPdwc0b',
-    week_full:'https://buy.stripe.com/5kQ14mevo3wv0z25Yfdwc0c',
-    month:'https://buy.stripe.com/bJeeVc1IC0kjgy05Yfdwc0d',
-    year:'https://buy.stripe.com/7sY6oG9b49UTftW72jdwc0e',
-    year_after_month:'https://buy.stripe.com/7sY6oG9b49UTftW72jdwc0e'
-  };
-  let url=links[selectedPlan]||links.month;
-  if(url.indexOf('#TODO')===0){alert('Checkout will connect here once the Stripe payment links are set up.');return;}
-  // Add prefilled email so Stripe uses the same email as account
-  const d=lsj('data')||{};
-  if(d.email){
-    url+=(url.includes('?')?'&':'?')+'prefilled_email='+encodeURIComponent(d.email);
-  }
+async function handlePay(){
+  // Dynamic Stripe Checkout. Currency is forced to USD server-side in
+  // /api/subscribe-checkout, so the hosted checkout can never show rubles.
   gev('subscribe_clicked',{plan:selectedPlan});pev('checkout');
-  const isStandalone=window.matchMedia('(display-mode:standalone)').matches||window.navigator.standalone;
-  if(isStandalone){
-    const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent);
-    if(isIOS){
-      window.location.href=url;
-    }else{
-      const a=document.createElement('a');
-      a.href=url;a.target='_blank';a.rel='noopener noreferrer';
-      document.body.appendChild(a);a.click();document.body.removeChild(a);
-    }
-  }else{
-    window.location.href=url;
-  }
+  const d=lsj('data')||{};
+  let url=null;
+  try{
+    const res=await fetch('/api/subscribe-checkout',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({plan:selectedPlan||'month',email:d.email||''})
+    });
+    const j=await res.json().catch(function(){return {};});
+    if(res.ok&&j&&j.url){url=j.url;}
+  }catch(e){}
+  if(!url){alert('Payment is temporarily unavailable. Please try again in a moment.');return;}
+  window.location.href=url;
 }
 
 // ============================================================
